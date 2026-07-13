@@ -1,6 +1,5 @@
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream;
-use std::process::Command;
 
 use lit_cli as cli;
 
@@ -46,8 +45,9 @@ fn main() {
             }
         }
     } else {
-        let _ = Command::new("open")
-            .args(["-a", "Lit", "--args", &raw_arg])
-            .spawn();
+        if let Err(e) = cli::launch_app(&cli::SystemLauncher, &raw_arg) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }

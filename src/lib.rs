@@ -1,5 +1,70 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::process::{Command, ExitStatus};
+
+pub const APP_NAME: &str = "Lit";
+pub const BUNDLE_ID: &str = "com.lit.app";
+
+pub trait AppLauncher {
+    fn launch_by_name(&self, name: &str, args: &[&str]) -> Result<ExitStatus, std::io::Error>;
+    fn launch_by_bundle_id(&self, id: &str, args: &[&str]) -> Result<ExitStatus, std::io::Error>;
+}
+
+pub struct SystemLauncher;
+
+impl AppLauncher for SystemLauncher {
+    fn launch_by_name(&self, name: &str, args: &[&str]) -> Result<ExitStatus, std::io::Error> {
+        Command::new("open").arg("-a").arg(name).args(args).status()
+    }
+
+    fn launch_by_bundle_id(&self, id: &str, args: &[&str]) -> Result<ExitStatus, std::io::Error> {
+        Command::new("open").arg("-b").arg(id).args(args).status()
+    }
+}
+
+#[must_use]
+pub fn launch_app_with_output(
+    launcher: &dyn AppLauncher,
+    raw_arg: &str,
+    diag: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let args = &["--args", raw_arg];
+
+    match launcher.launch_by_name(APP_NAME, args) {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => {
+            let _ = writeln!(
+                diag,
+                "lit: open -a {APP_NAME} exited with status {status}"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(diag, "lit: open -a {APP_NAME} failed: {e}");
+        }
+    }
+
+    match launcher.launch_by_bundle_id(BUNDLE_ID, args) {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => {
+            let _ = writeln!(
+                diag,
+                "lit: open -b {BUNDLE_ID} exited with status {status}"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(diag, "lit: open -b {BUNDLE_ID} failed: {e}");
+        }
+    }
+
+    Err(format!(
+        "lit: could not launch {APP_NAME}. Is the app installed in /Applications?"
+    ))
+}
+
+#[must_use]
+pub fn launch_app(launcher: &dyn AppLauncher, raw_arg: &str) -> Result<(), String> {
+    launch_app_with_output(launcher, raw_arg, &mut std::io::stderr())
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PositionSuffix {
@@ -176,7 +241,55 @@ pub fn cli_target_to_socket_request(target: &CliTarget) -> Option<SocketRequest>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
+    use std::os::unix::process::ExitStatusExt;
+
+    struct FakeLauncher {
+        by_name_result: Result<ExitStatus, std::io::ErrorKind>,
+        by_bundle_result: Result<ExitStatus, std::io::ErrorKind>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeLauncher {
+        fn new(
+            by_name: Result<ExitStatus, std::io::ErrorKind>,
+            by_bundle: Result<ExitStatus, std::io::ErrorKind>,
+        ) -> Self {
+            Self {
+                by_name_result: by_name,
+                by_bundle_result: by_bundle,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AppLauncher for FakeLauncher {
+        fn launch_by_name(&self, name: &str, _args: &[&str]) -> Result<ExitStatus, std::io::Error> {
+            self.calls.borrow_mut().push(format!("by_name:{name}"));
+            match self.by_name_result {
+                Ok(s) => Ok(s),
+                Err(kind) => Err(std::io::Error::new(kind, "fake by_name error")),
+            }
+        }
+
+        fn launch_by_bundle_id(&self, id: &str, _args: &[&str]) -> Result<ExitStatus, std::io::Error> {
+            self.calls.borrow_mut().push(format!("by_bundle:{id}"));
+            match self.by_bundle_result {
+                Ok(s) => Ok(s),
+                Err(kind) => Err(std::io::Error::new(kind, "fake by_bundle error")),
+            }
+        }
+    }
+
+    fn exit_ok() -> ExitStatus {
+        ExitStatus::from_raw(0)
+    }
+
+    fn exit_fail() -> ExitStatus {
+        // On Unix, raw 256 = exit code 1
+        ExitStatus::from_raw(256)
+    }
 
     #[test]
     fn parse_position_suffix_line_and_col() {
@@ -524,5 +637,163 @@ mod tests {
     fn test_cli_target_to_socket_request_invalid() {
         let target = CliTarget::Invalid("bad".to_string());
         assert!(cli_target_to_socket_request(&target).is_none());
+    }
+
+    // --- Phase 1: Constants and trait ---
+
+    #[test]
+    fn test_app_constants() {
+        assert_eq!(APP_NAME, "Lit");
+        assert_eq!(BUNDLE_ID, "com.lit.app");
+    }
+
+    #[test]
+    fn test_app_launcher_trait_compiles() {
+        let fake = FakeLauncher::new(Ok(exit_ok()), Ok(exit_ok()));
+        let _: &dyn AppLauncher = &fake;
+    }
+
+    #[test]
+    fn test_system_launcher_type_checks() {
+        let _: &dyn AppLauncher = &SystemLauncher;
+    }
+
+    // --- Phase 2: launch_app fallback chain ---
+
+    #[test]
+    fn test_launch_app_by_name_succeeds() {
+        let fake = FakeLauncher::new(Ok(exit_ok()), Ok(exit_ok()));
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_ok());
+        assert_eq!(*fake.calls.borrow(), vec!["by_name:Lit"]);
+        assert!(diag.is_empty());
+    }
+
+    #[test]
+    fn test_launch_app_by_name_spawn_error_falls_back_to_bundle() {
+        let fake = FakeLauncher::new(
+            Err(std::io::ErrorKind::NotFound),
+            Ok(exit_ok()),
+        );
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_ok());
+        assert_eq!(
+            *fake.calls.borrow(),
+            vec!["by_name:Lit", "by_bundle:com.lit.app"]
+        );
+        let diag_str = String::from_utf8(diag).unwrap();
+        assert!(diag_str.contains("open -a Lit"));
+    }
+
+    #[test]
+    fn test_launch_app_by_name_exit_nonzero_falls_back_to_bundle() {
+        let fake = FakeLauncher::new(Ok(exit_fail()), Ok(exit_ok()));
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_ok());
+        assert_eq!(
+            *fake.calls.borrow(),
+            vec!["by_name:Lit", "by_bundle:com.lit.app"]
+        );
+        let diag_str = String::from_utf8(diag).unwrap();
+        assert!(diag_str.contains("open -a Lit"));
+        assert!(diag_str.contains("status"));
+    }
+
+    #[test]
+    fn test_launch_app_both_spawn_errors() {
+        let fake = FakeLauncher::new(
+            Err(std::io::ErrorKind::NotFound),
+            Err(std::io::ErrorKind::NotFound),
+        );
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("could not launch"));
+        assert!(err.contains("installed"));
+        assert_eq!(
+            *fake.calls.borrow(),
+            vec!["by_name:Lit", "by_bundle:com.lit.app"]
+        );
+        let diag_str = String::from_utf8(diag).unwrap();
+        assert!(diag_str.contains("open -a Lit"));
+        assert!(diag_str.contains("open -b com.lit.app"));
+    }
+
+    #[test]
+    fn test_launch_app_both_exit_nonzero() {
+        let fake = FakeLauncher::new(Ok(exit_fail()), Ok(exit_fail()));
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_launch_app_error_message_actionable() {
+        let fake = FakeLauncher::new(
+            Err(std::io::ErrorKind::NotFound),
+            Err(std::io::ErrorKind::NotFound),
+        );
+        let mut diag = Vec::new();
+        let err = launch_app_with_output(&fake, "/tmp/test.md", &mut diag).unwrap_err();
+        assert!(err.contains("installed"));
+        assert!(err.contains("/Applications"));
+    }
+
+    #[test]
+    fn test_launch_app_no_diagnostics_on_immediate_success() {
+        let fake = FakeLauncher::new(Ok(exit_ok()), Ok(exit_ok()));
+        let mut diag = Vec::new();
+        let _ = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(diag.is_empty());
+    }
+
+    #[test]
+    fn test_launch_app_name_error_then_bundle_error_both_logged() {
+        let fake = FakeLauncher::new(
+            Err(std::io::ErrorKind::PermissionDenied),
+            Ok(exit_fail()),
+        );
+        let mut diag = Vec::new();
+        let _ = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        let diag_str = String::from_utf8(diag).unwrap();
+        assert!(diag_str.contains("open -a Lit"));
+        assert!(diag_str.contains("open -b com.lit.app"));
+    }
+
+    #[test]
+    fn test_launch_app_name_nonzero_then_bundle_error() {
+        let fake = FakeLauncher::new(
+            Ok(exit_fail()),
+            Err(std::io::ErrorKind::NotFound),
+        );
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_err());
+        assert_eq!(
+            *fake.calls.borrow(),
+            vec!["by_name:Lit", "by_bundle:com.lit.app"]
+        );
+    }
+
+    #[test]
+    fn test_launch_app_by_name_error_then_bundle_success() {
+        let fake = FakeLauncher::new(
+            Err(std::io::ErrorKind::PermissionDenied),
+            Ok(exit_ok()),
+        );
+        let mut diag = Vec::new();
+        let result = launch_app_with_output(&fake, "/tmp/test.md", &mut diag);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_launch_app_wrapper_returns_result() {
+        let fake = FakeLauncher::new(Ok(exit_ok()), Ok(exit_ok()));
+        let result = launch_app(&fake, "/tmp/test.md");
+        assert!(result.is_ok());
     }
 }
