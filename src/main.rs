@@ -45,7 +45,8 @@ fn main() {
             }
         }
     } else {
-        if let Err(e) = cli::launch_app(&cli::SystemLauncher, &raw_arg) {
+        let launch_arg = cli::cli_target_to_launch_arg(&target).unwrap_or(raw_arg);
+        if let Err(e) = cli::launch_app(&cli::SystemLauncher, &launch_arg) {
             eprintln!("{e}");
             std::process::exit(1);
         }

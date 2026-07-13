@@ -238,6 +238,28 @@ pub fn cli_target_to_socket_request(target: &CliTarget) -> Option<SocketRequest>
     }
 }
 
+pub fn cli_target_to_launch_arg(target: &CliTarget) -> Option<String> {
+    match target {
+        CliTarget::Directory(path) => Some(path.to_string_lossy().to_string()),
+        CliTarget::File {
+            workspace,
+            file,
+            line,
+            col,
+        } => {
+            let mut s = workspace.join(file).to_string_lossy().to_string();
+            if let Some(l) = line {
+                s.push_str(&format!(":{l}"));
+                if let Some(c) = col {
+                    s.push_str(&format!(":{c}"));
+                }
+            }
+            Some(s)
+        }
+        CliTarget::Invalid(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +817,64 @@ mod tests {
         let fake = FakeLauncher::new(Ok(exit_ok()), Ok(exit_ok()));
         let result = launch_app(&fake, "/tmp/test.md");
         assert!(result.is_ok());
+    }
+
+    // --- cli_target_to_launch_arg ---
+
+    #[test]
+    fn test_cli_target_to_launch_arg_directory() {
+        let target = CliTarget::Directory(PathBuf::from("/tmp/mydir"));
+        assert_eq!(
+            cli_target_to_launch_arg(&target),
+            Some("/tmp/mydir".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cli_target_to_launch_arg_file_line_and_col() {
+        let target = CliTarget::File {
+            workspace: PathBuf::from("/tmp/ws"),
+            file: "file.md".to_string(),
+            line: Some(10),
+            col: Some(5),
+        };
+        assert_eq!(
+            cli_target_to_launch_arg(&target),
+            Some("/tmp/ws/file.md:10:5".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cli_target_to_launch_arg_file_line_only() {
+        let target = CliTarget::File {
+            workspace: PathBuf::from("/tmp/ws"),
+            file: "file.md".to_string(),
+            line: Some(42),
+            col: None,
+        };
+        assert_eq!(
+            cli_target_to_launch_arg(&target),
+            Some("/tmp/ws/file.md:42".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cli_target_to_launch_arg_file_no_position() {
+        let target = CliTarget::File {
+            workspace: PathBuf::from("/tmp/ws"),
+            file: "file.md".to_string(),
+            line: None,
+            col: None,
+        };
+        assert_eq!(
+            cli_target_to_launch_arg(&target),
+            Some("/tmp/ws/file.md".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cli_target_to_launch_arg_invalid() {
+        let target = CliTarget::Invalid("bad".to_string());
+        assert!(cli_target_to_launch_arg(&target).is_none());
     }
 }
